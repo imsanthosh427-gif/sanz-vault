@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>San'z Vault - Private Data Storage</title>
+    <!-- Load Tailwind CSS for styling -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Load Lucide Icons for aesthetic UI elements -->
+    <script src="https://unpkg.com/lucide@latest/dist/umd/lucide.js"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #0d1117; /* Dark background */
+            color: #c9d1d9; /* Light text */
+        }
+        .container {
+            max-width: 768px; /* Max width for readability on desktop */
+        }
+        .card {
+            background-color: #161b22;
+            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+        }
+        .btn-primary {
+            background-color: #238636;
+            transition: background-color 0.2s;
+        }
+        .btn-primary:hover {
+            background-color: #2ea043;
+        }
+    </style>
+</head>
+<body class="min-h-screen p-4 sm:p-6 flex justify-center">
+
+    <div id="app" class="container w-full">
+        <!-- Header -->
+        <header class="text-center mb-8">
+            <h1 class="text-4xl font-bold text-emerald-400">San'z Vault</h1>
+            <p id="user-info" class="text-sm text-gray-500 mt-1">Status: Initializing Secure Connection...</p>
+        </header>
+
+        <!-- Loading/Status/Error Area -->
+        <div id="status-message" class="text-center p-4 rounded-lg mb-6 bg-yellow-900/50 text-yellow-300">
+            Connecting to Firebase and Authenticating User...
+        </div>
+
+        <!-- Main Content (Hidden until authenticated) -->
+        <div id="main-content" class="hidden">
+
+            <!-- Item Input Form -->
+            <div class="card p-6 rounded-xl mb-8">
+                <h2 class="text-xl font-semibold mb-4 flex items-center">
+                    <i data-lucide="plus-square" class="w-5 h-5 mr-2 text-emerald-400"></i>
+                    Add New Secret
+                </h2>
+                <form id="vault-form" class="space-y-4">
+                    <input type="text" id="item-title" placeholder="Title (e.g., WiFi Password, New Idea)" required
+                           class="w-full p-3 rounded-lg bg-gray-700/50 border border-gray-700 focus:ring-emerald-500 focus:border-emerald-500 text-white">
+
+                    <textarea id="item-content" placeholder="Text Content or Link/URL" required
+                              class="w-full p-3 rounded-lg bg-gray-700/50 border border-gray-700 focus:ring-emerald-500 focus:border-emerald-500 text-white h-24"></textarea>
+
+                    <input type="url" id="item-image-url" placeholder="Optional Image URL (for visual reference)"
+                           class="w-full p-3 rounded-lg bg-gray-700/50 border border-gray-700 focus:ring-emerald-500 focus:border-emerald-500 text-white">
+
+                    <button type="submit" class="btn-primary w-full p-3 rounded-lg text-white font-medium flex items-center justify-center">
+                        <i data-lucide="save" class="w-5 h-5 mr-2"></i>
+                        Save to Vault
+                    </button>
+                </form>
+            </div>
+
+            <!-- Vault Items List -->
+            <h2 class="text-2xl font-semibold mb-4 text-gray-300 flex items-center">
+                <i data-lucide="lock-keyhole" class="w-6 h-6 mr-2 text-emerald-400"></i>
+                Your Items
+            </h2>
+            <div id="vault-list" class="space-y-4">
+                <p class="text-center text-gray-500 p-6" id="empty-state">No items stored yet. Add one above!</p>
+            </div>
+        </div>
+
+    </div>
+
+    <script type="module">
+        // Global Firebase Configuration and Setup
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { 
+            getAuth, 
+            signInAnonymously,
+            signInWithCustomToken, // Added this import
+            onAuthStateChanged 
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { 
+            getFirestore, 
+            collection, 
+            addDoc, 
+            deleteDoc, 
+            doc, 
+            onSnapshot, 
+            query,
+            serverTimestamp 
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        // --- CONFIGURATION & AUTH SETUP ---
+        // 1. Check for Canvas environment configuration (preferred, for Preview functionality)
+        const isCanvasEnvironment = typeof __firebase_config !== 'undefined';
+        
+        let firebaseConfig = { 
+            // Dummy values for static deployment fallback
+            apiKey: "AIzaSy_dummy-key-for-netlify-fix", 
+            authDomain: "sanzvault-dummy.firebaseapp.com", 
+            projectId: "sanz-vault-dummy",
+            storageBucket: "sanz-vault-dummy.appspot.com",
+            messagingSenderId: "12345",
+            appId: "1:12345:web:12345"
+        };
+        let appId = 'SanzVaultAppID'; // Default for vault pathing
+
+        if (isCanvasEnvironment) {
+            try {
+                firebaseConfig = JSON.parse(__firebase_config);
+                appId = __app_id;
+            } catch(e) {
+                console.error("Error parsing __firebase_config, falling back to dummy config.", e);
+            }
+        }
+        
+        const authToken = isCanvasEnvironment ? __initial_auth_token : null;
+        // ------------------------------------
+
+        let db;
+        let auth;
+        let userId = null;
+        let vaultCollectionRef = null;
+
+        // DOM Elements
+        const statusMessageEl = document.getElementById('status-message');
+        const mainContentEl = document.getElementById('main-content');
+        const vaultForm = document.getElementById('vault-form');
+        const vaultList = document.getElementById('vault-list');
+        const emptyStateEl = document.getElementById('empty-state');
+        const userInfoEl = document.getElementById('user-info');
+
+        /**
+         * Converts the base path and user ID into the secure Firestore collection path.
+         * @param {string} uid The authenticated user ID.
+         * @returns {string} The full path string.
+         */
+        const getVaultPath = (uid) => {
+            // Path structure for private user data in this specific app context
+            return `/artifacts/${appId}/users/${uid}/san_z_vault_data`;
+        };
+
+        /**
+         * Displays a temporary message in the status area.
+         */
+        const showStatus = (message, type = 'info') => {
+            let bgColor = 'bg-yellow-900/50';
+            let textColor = 'text-yellow-300';
+            
+            if (type === 'error') {
+                bgColor = 'bg-red-900/50';
+                textColor = 'text-red-300';
+            } else if (type === 'success') {
+                bgColor = 'bg-green-900/50';
+                textColor = 'text-green-300';
+            }
+
+            statusMessageEl.className = `text-center p-4 rounded-xl mb-6 ${bgColor} ${textColor}`;
+            statusMessageEl.textContent = message;
+            statusMessageEl.classList.remove('hidden');
+
+            // Hide status after a few seconds unless it's a persistent error
+            if (type !== 'error') {
+                setTimeout(() => {
+                    statusMessageEl.classList.add('hidden');
+                }, 4000);
+            }
+        };
+
+        /**
+         * Renders a single vault item card to the list.
+         */
+        const renderVaultItem = (item) => {
+            const isUrl = item.content && item.content.startsWith('http');
+            const itemElement = document.createElement('div');
+            itemElement.id = `item-${item.id}`;
+            itemElement.className = 'card p-4 rounded-xl border border-gray-700 flex flex-col sm:flex-row justify-between';
+            
+            const contentDiv = document.createElement('div');
+            contentDiv.className = 'flex-grow';
+            
+            const titleEl = document.createElement('h3');
+            titleEl.className = 'text-lg font-bold text-emerald-400 mb-1';
+            titleEl.textContent = item.title;
+
+            const contentEl = document.createElement('p');
+            contentEl.className = 'text-gray-400 text-sm mb-3 whitespace-pre-wrap';
+            
+            if (isUrl) {
+                contentEl.innerHTML = `Link: <a href="${item.content}" target="_blank" class="text-blue-400 hover:text-blue-300 underline break-all">${item.content}</a>`;
+            } else {
+                contentEl.textContent = item.content;
+            }
+
+            contentDiv.appendChild(titleEl);
+            contentDiv.appendChild(contentEl);
+
+            // Optional Image Preview
+            if (item.imageUrl) {
+                const imgEl = document.createElement('img');
+                imgEl.src = item.imageUrl;
+                imgEl.alt = item.title;
+                imgEl.className = 'w-full h-auto max-h-40 object-cover rounded-lg mb-3 sm:mb-0 sm:mr-4 border border-gray-600';
+                imgEl.onerror = () => {
+                    imgEl.style.display = 'none'; // Hide if image fails to load
+                };
+                contentDiv.prepend(imgEl);
+            }
+
+            // Actions (Delete Button)
+            const actionsDiv = document.createElement('div');
+            actionsDiv.className = 'flex-shrink-0 mt-3 sm:mt-0 sm:ml-4 flex justify-end items-start';
+
+            const deleteBtn = document.createElement('button');
+            deleteBtn.className = 'bg-red-600 hover:bg-red-700 text-white p-2 rounded-lg transition-colors flex items-center';
+            deleteBtn.innerHTML = '<i data-lucide="trash-2" class="w-4 h-4"></i>';
+            deleteBtn.title = 'Delete Item';
+            deleteBtn.onclick = () => deleteItem(item.id);
+            
+            actionsDiv.appendChild(deleteBtn);
+
+            itemElement.appendChild(contentDiv);
+            itemElement.appendChild(actionsDiv);
+            
+            return itemElement;
+        };
+
+        /**
+         * Subscribes to the vault collection and updates the UI in real-time. (Read operation)
+         */
+        const loadVaultItems = () => {
+            if (!vaultCollectionRef) return;
+
+            // Query the collection
+            const q = query(vaultCollectionRef);
+
+            onSnapshot(q, (snapshot) => {
+                vaultList.innerHTML = ''; // Clear existing items
+
+                if (snapshot.empty) {
+                    emptyStateEl.classList.remove('hidden');
+                } else {
+                    emptyStateEl.classList.add('hidden');
+                    
+                    // Convert and sort data in memory (by timestamp descending - newest first)
+                    const items = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                    items.sort((a, b) => {
+                        // Use 0 for fallback if serverTimestamp hasn't resolved yet
+                        const timeA = a.timestamp ? a.timestamp.toDate().getTime() : 0;
+                        const timeB = b.timestamp ? b.timestamp.toDate().getTime() : 0;
+                        return timeB - timeA;
+                    });
+
+                    items.forEach(item => {
+                        const itemEl = renderVaultItem(item);
+                        vaultList.appendChild(itemEl);
+                    });
+                    
+                    // Re-run lucide icons rendering
+                    lucide.createIcons();
+                }
+            }, (error) => {
+                console.error("Error listening to vault data: ", error);
+                showStatus(`Failed to load vault items: ${error.message}`, 'error');
+            });
+        };
+
+        /**
+         * Handles adding a new item to the vault. (Create operation)
+         */
+        const addItem = async (e) => {
+            e.preventDefault();
+            
+            const title = document.getElementById('item-title').value.trim();
+            const content = document.getElementById('item-content').value.trim();
+            const imageUrl = document.getElementById('item-image-url').value.trim();
+            
+            if (!title || !content) {
+                showStatus("Title and Content are required.", 'error');
+                return;
+            }
+
+            try {
+                const newItem = {
+                    title: title,
+                    content: content,
+                    imageUrl: imageUrl || null,
+                    timestamp: serverTimestamp() // Use Firestore server timestamp
+                };
+
+                await addDoc(vaultCollectionRef, newItem);
+                
+                // Clear the form on success
+                vaultForm.reset();
+                showStatus("Item saved successfully!", 'success');
+            } catch (error) {
+                console.error("Error adding document: ", error);
+                showStatus(`Error saving item: ${error.message}`, 'error');
+            }
+        };
+
+        /**
+         * Handles deleting a vault item. (Delete operation)
+         */
+        const deleteItem = async (itemId) => {
+            // NOTE: window.confirm() is used as a simple blocking confirmation modal.
+            if (!window.confirm('Are you sure you want to delete this item from San\'z Vault? This cannot be undone.')) return;
+
+            try {
+                const itemDocRef = doc(db, vaultCollectionRef.path, itemId);
+                await deleteDoc(itemDocRef);
+                showStatus("Item deleted.", 'success');
+            } catch (error) {
+                console.error("Error removing document: ", error);
+                showStatus(`Error deleting item: ${error.message}`, 'error');
+            }
+        };
+
+
+        /**
+         * Initializes Firebase and handles authentication.
+         */
+        const initFirebase = async () => {
+            try {
+                const app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+
+                // Authenticate using the custom token (for Canvas Preview) or anonymously (for Netlify fallback)
+                if (authToken) {
+                    await signInWithCustomToken(auth, authToken);
+                    console.log("Signed in using custom token.");
+                } else {
+                    await signInAnonymously(auth);
+                    console.log("Signed in anonymously.");
+                }
+                
+                // Wait for auth state to be resolved
+                onAuthStateChanged(auth, (user) => {
+                    if (user) {
+                        userId = user.uid;
+                        // Define the collection path using the unique ID
+                        vaultCollectionRef = collection(db, getVaultPath(userId));
+                        
+                        // Update UI to show success and hide loading
+                        userInfoEl.textContent = `Anonymous User ID: ${userId.substring(0, 8)}... (Data is stored privately to this ID)`;
+                        mainContentEl.classList.remove('hidden');
+                        statusMessageEl.classList.add('hidden');
+                        showStatus(`Vault unlocked! Welcome, Anonymous User.`, 'success');
+                        
+                        // Start listening for data changes
+                        loadVaultItems();
+
+                        // Attach form listener
+                        vaultForm.addEventListener('submit', addItem);
+                        
+                    } else {
+                        showStatus('Authentication failed. Cannot access vault.', 'error');
+                    }
+                });
+
+            } catch (error) {
+                console.error("Firebase Initialization or Auth Error:", error);
+                showStatus(`CRITICAL ERROR: Failed to connect to Firebase. Please check console for details.`, 'error');
+            }
+        };
+
+        window.onload = initFirebase;
+    </script>
+</body>
+</html>
